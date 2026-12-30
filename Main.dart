@@ -1,14 +1,18 @@
-
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 
+import 'firebase_options.dart';
 import 'database_helper.dart';
 import 'game_details_page.dart';
 import 'navigation_screen.dart';
+import 'statistics_page.dart';
 
 // COLORS
 const Color backgroundColor = Color(0xFF12111A);
@@ -49,7 +53,14 @@ String getGameImage(String game) {
   }
 }
 
-void main() {
+// MAIN FUNCTION - FIREBASE INITIALIZATION
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  await Firebase.initializeApp(
+    options: DefaultFirebaseOptions.currentPlatform,
+  );
+
   runApp(const GameRouletteApp());
 }
 
@@ -177,6 +188,7 @@ class _AuthScreenState extends State<AuthScreen> {
     );
   }
 
+
   Future<void> submit() async {
     final email = emailController.text.trim().toLowerCase();
     final password = passwordController.text;
@@ -203,52 +215,145 @@ class _AuthScreenState extends State<AuthScreen> {
 
     try {
       final db = DatabaseHelper.instance;
+      final auth = FirebaseAuth.instance;
 
       if (isSignUp) {
-        final salt = generateSalt();
-        final passwordHash = hashPassword(password, salt);
-
-        final userId = await db.createAccount(
-          username: username,
+        // CREATE ACCOUNT USING FIREBASE
+        final credential = await auth.createUserWithEmailAndPassword(
           email: email,
-          passwordHash: passwordHash,
-          salt: salt,
+          password: password,
         );
 
-        final user = await db.getUserById(userId);
+        final firebaseUser = credential.user;
 
-        if (user != null && mounted) {
-          await openUser(user, remember: false);
+        if (firebaseUser == null) {
+          throw Exception('Firebase account could not be created.');
+        }
+
+        await firebaseUser.updateDisplayName(username);
+        await FirebaseFirestore.instance
+            .collection('users')
+            .doc(firebaseUser.uid)
+            .set({
+          'username': username,
+          'email': email,
+          'role': 'user',
+          'createdAt': FieldValue.serverTimestamp(),
+        }
+        );
+
+        // CHECK IF A LOCAL PROFILE ALREADY EXISTS
+        Map<String, dynamic>? localUser =
+        await db.getUserByEmail(email);
+
+        // CREATE LOCAL PROFILE IF NEEDED
+        if (localUser == null) {
+          final salt = generateSalt();
+          final passwordHash = hashPassword(password, salt);
+
+          final userId = await db.createAccount(
+            username: username,
+            email: email,
+            passwordHash: passwordHash,
+            salt: salt,
+          );
+
+          localUser = await db.getUserById(userId);
+        }
+
+        if (localUser != null && mounted) {
+          await openUser(localUser, remember: false);
+        } else {
+          showMessage('Account created, but local profile could not be loaded. Please log in.');
         }
       } else {
-        final user = await db.getUserByEmail(email);
+        // LOGIN USING FIREBASE FIRST
+        try {
+          final credential = await auth.signInWithEmailAndPassword(
+            email: email,
+            password: password,
+          );
 
-        if (user == null) {
-          showMessage('Account not found. Please sign up.');
-        } else {
-          final salt = user['salt'] as String;
-          final savedHash = user['password_hash'] as String;
-          final enteredHash = hashPassword(password, salt);
+          if (credential.user == null) {
+            throw Exception('Login failed.');
+          }
 
-          if (savedHash != enteredHash) {
-            showMessage('Incorrect password.');
-          } else if (mounted) {
-            await openUser(user, remember: rememberMe);
+          // FIND LOCAL PROFILE
+          Map<String, dynamic>? localUser =
+          await db.getUserByEmail(email);
+
+          // CREATE LOCAL PROFILE IF IT DOES NOT EXIST
+          if (localUser == null) {
+            final salt = generateSalt();
+            final passwordHash = hashPassword(password, salt);
+
+            final userId = await db.createAccount(
+              username: credential.user!.displayName ?? email.split('@')[0],
+              email: email,
+              passwordHash: passwordHash,
+              salt: salt,
+            );
+
+            localUser = await db.getUserById(userId);
+          }
+
+          if (localUser != null && mounted) {
+            await openUser(localUser, remember: rememberMe);
+          } else {
+            showMessage('Could not load your account profile.');
+          }
+        } on FirebaseAuthException catch (e) {
+          // OLD LOCAL ACCOUNTS: FALLBACK TO SQLITE
+          if (e.code == 'user-not-found') {
+            final localUser = await db.getUserByEmail(email);
+
+            if (localUser == null) {
+              showMessage('Account not found. Please sign up.');
+            } else {
+              final salt = localUser['salt'] as String;
+              final savedHash = localUser['password_hash'] as String;
+              final enteredHash = hashPassword(password, salt);
+
+              if (savedHash != enteredHash) {
+                showMessage('Incorrect password.');
+              } else if (mounted) {
+                await openUser(localUser, remember: rememberMe);
+              }
+            }
+          } else if (e.code == 'wrong-password' ||
+              e.code == 'invalid-credential') {
+            showMessage('Incorrect email or password.');
+          } else if (e.code == 'too-many-requests') {
+            showMessage('Too many attempts. Please try again later.');
+          } else if (e.code == 'network-request-failed') {
+            showMessage('Please check your internet connection.');
+          } else {
+            showMessage('Login error: ${e.message ?? e.code}');
           }
         }
       }
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'email-already-in-use') {
+        showMessage('This email is already registered. Please log in.');
+      } else if (e.code == 'invalid-email') {
+        showMessage('Please enter a valid email address.');
+      } else if (e.code == 'weak-password') {
+        showMessage('Password is too weak. Use at least 6 characters.');
+      } else if (e.code == 'network-request-failed') {
+        showMessage('Please check your internet connection.');
+      } else {
+        showMessage('Authentication error: ${e.message ?? e.code}');
+      }
     } catch (e) {
-      showMessage(
-        isSignUp
-            ? 'Could not create account. This email may already be registered.'
-            : 'Login error: $e',
-      );
-    }
-
-    if (mounted) {
-      setState(() => isLoading = false);
+      showMessage('An error occurred: $e');
+    } finally {
+      if (mounted) {
+        setState(() => isLoading = false);
+      }
     }
   }
+
+
 
   Future<void> openUser(
       Map<String, dynamic> user, {
@@ -558,8 +663,7 @@ class _AuthScreenState extends State<AuthScreen> {
                             children: [
                               Expanded(
                                 child: Divider(
-                                  color:
-                                  Colors.white.withValues(alpha: 0.15),
+                                  color: Colors.white.withValues(alpha: 0.15),
                                 ),
                               ),
                               const Padding(
@@ -574,8 +678,7 @@ class _AuthScreenState extends State<AuthScreen> {
                               ),
                               Expanded(
                                 child: Divider(
-                                  color:
-                                  Colors.white.withValues(alpha: 0.15),
+                                  color: Colors.white.withValues(alpha: 0.15),
                                 ),
                               ),
                             ],
@@ -650,7 +753,6 @@ class _AuthScreenState extends State<AuthScreen> {
     );
   }
 }
-
 // MAIN USER SCREEN
 class MainAppScreen extends StatefulWidget {
   final Map<String, dynamic> user;
@@ -1113,20 +1215,29 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
+
   // LOGOUT
   Future<void> logout() async {
     final prefs = await SharedPreferences.getInstance();
+
     await prefs.remove('remembered_user_id');
+
+    if (FirebaseAuth.instance.currentUser != null) {
+      await FirebaseAuth.instance.signOut();
+    }
 
     if (!mounted) return;
 
     Navigator.pushAndRemoveUntil(
       context,
-      MaterialPageRoute(builder: (_) => const AuthScreen()),
+      MaterialPageRoute(
+        builder: (_) => const AuthScreen(),
+      ),
           (route) => false,
     );
   }
 
+  // MAIN APP BUILD
   @override
   Widget build(BuildContext context) {
     return NavigationScreen(
@@ -1141,26 +1252,44 @@ class _MainAppScreenState extends State<MainAppScreen> {
         games: games,
         categories: categories,
         gameCategories: gameCategories,
+        favoriteGames: favoriteGames,
         isLoading: isLoading,
         onAdd: addGame,
         onEdit: editGame,
         onDelete: deleteGame,
-        favoriteGames: favoriteGames,
         buildGameCard: buildGameCard,
       ),
       favoritesPage: FavoritesPage(
-        games: games.where(favoriteGames.contains).toList(),
+        games: favoriteGames.toList(),
         isLoading: isLoading,
         buildGameCard: buildGameCard,
       ),
+
       settingsPage: SettingsPage(
         username: username,
         email: email,
         onLogout: logout,
+        onAdmin: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => const AdminDashboardPage(),
+            ),
+          );
+        },
+      ),
+      statisticsPage: StatisticsPage(
+        games: games,
+        categories: categories,
+        gameCategories: gameCategories,
+        favoriteGames: favoriteGames,
       ),
     );
   }
 }
+
+// HOME PAGE
+
 
 // HOME PAGE
 class HomePage extends StatefulWidget {
@@ -1830,12 +1959,14 @@ class SettingsPage extends StatelessWidget {
   final String username;
   final String email;
   final VoidCallback onLogout;
+  final VoidCallback onAdmin;
 
   const SettingsPage({
     super.key,
     required this.username,
     required this.email,
     required this.onLogout,
+    required this.onAdmin,
   });
 
   Widget settingItem(
@@ -1945,7 +2076,26 @@ class SettingsPage extends StatelessWidget {
               ),
             ),
 
-            const SizedBox(height: 20),
+const SizedBox(height: 20),
+
+SizedBox(
+width: double.infinity,
+height: 48,
+child: ElevatedButton.icon(
+onPressed: onAdmin,
+icon: const Icon(Icons.admin_panel_settings),
+label: const Text('ADMIN DASHBOARD'),
+style: ElevatedButton.styleFrom(
+backgroundColor: purpleColor,
+foregroundColor: Colors.white,
+),
+),
+),
+
+const SizedBox(height: 12),
+
+
+const SizedBox(height: 20),
 
             SizedBox(
               width: double.infinity,
@@ -2068,6 +2218,123 @@ class SettingsPage extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class AdminDashboardPage extends StatelessWidget {
+  const AdminDashboardPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final user = FirebaseAuth.instance.currentUser;
+
+    if (user == null) {
+      return const Scaffold(
+        body: Center(child: Text('Please log in with an admin account.')),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF12111A),
+      appBar: AppBar(
+        title: const Text('Admin Dashboard'),
+        backgroundColor: const Color(0xFF211D30),
+      ),
+      body: FutureBuilder(
+        future: FirebaseFirestore.instance
+            .collection('users')
+            .doc(user.uid)
+            .get(),
+        builder: (context, adminSnapshot) {
+          if (adminSnapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+
+          final emailHash = sha256
+              .convert(
+            utf8.encode(user.email?.trim().toLowerCase() ?? ''),
+          )
+              .toString();
+
+          if (emailHash !=
+              'f6342b131bb6307d70845a0a9b7d7b6337142ed700787fc72cae1737963af059') {
+            return const Center(
+              child: Text(
+                'Access denied. Admin only.',
+                style: TextStyle(color: Colors.redAccent),
+              ),
+            );
+          }
+
+          return StreamBuilder(
+            stream: FirebaseFirestore.instance
+                .collection('users')
+                .snapshots(),
+            builder: (context, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting) {
+                return const Center(child: CircularProgressIndicator());
+              }
+
+              if (snapshot.hasError) {
+                return Center(
+                  child: Text('Error: ${snapshot.error}'),
+                );
+              }
+
+              final users = snapshot.data?.docs ?? [];
+
+              return Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Total Users: ${users.length}',
+                      style: const TextStyle(
+                        color: lightPurple,
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: users.length,
+                        itemBuilder: (context, index) {
+                          final data = users[index].data();
+
+                          return Card(
+                            color: cardColor,
+                            child: ListTile(
+                              leading: const Icon(
+                                Icons.person,
+                                color: lightPurple,
+                              ),
+                              title: Text(
+                                data['username'] ?? 'Unknown',
+                              ),
+                              subtitle: Text(
+                                data['email'] ?? '',
+                              ),
+                              trailing: Text(
+                                data['role'] ?? 'user',
+                                style: const TextStyle(
+                                  color: lightPurple,
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          );
+        },
       ),
     );
   }
