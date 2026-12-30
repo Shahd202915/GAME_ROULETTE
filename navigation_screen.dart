@@ -6,6 +6,8 @@ class NavigationScreen extends StatefulWidget {
   final Widget libraryPage;
   final Widget favoritesPage;
   final Widget settingsPage;
+  final Widget statisticsPage;
+
 
   const NavigationScreen({
     super.key,
@@ -13,6 +15,7 @@ class NavigationScreen extends StatefulWidget {
     required this.libraryPage,
     required this.favoritesPage,
     required this.settingsPage,
+    required this.statisticsPage,
   });
 
   @override
@@ -30,6 +33,7 @@ class _NavigationScreenState extends State<NavigationScreen> {
       widget.libraryPage,
       widget.favoritesPage,
       widget.settingsPage,
+      widget.statisticsPage,
     ];
 
     return Scaffold(
@@ -82,6 +86,14 @@ class _NavigationScreenState extends State<NavigationScreen> {
               color: Color(0xFFB99AFF),
             ),
             label: 'Settings',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.bar_chart_outlined),
+            selectedIcon: Icon(
+              Icons.bar_chart,
+              color: Color(0xFFB99AFF),
+            ),
+            label: 'Statistics',
           ),
         ],
       ),
